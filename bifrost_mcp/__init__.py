@@ -1,1 +1,1 @@
-"""Bifrost MCP package."""
+"""Bifrost's persistent SSH service."""
