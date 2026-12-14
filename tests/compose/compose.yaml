@@ -1,0 +1,39 @@
+services:
+  ssh:
+    image: bifrost-integration
+    build:
+      context: ../..
+      dockerfile: tests/compose/Dockerfile
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        ssh-keygen -A
+        exec /usr/sbin/sshd -D -e -o PasswordAuthentication=yes -o PidFile=/run/sshd.pid
+    healthcheck:
+      test: ["CMD-SHELL", "ssh-keyscan -T 2 localhost >/dev/null 2>&1"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+  bifrost:
+    image: bifrost-integration
+    user: bifrost
+    depends_on:
+      ssh:
+        condition: service_healthy
+    environment:
+      BIFROST_TOKEN: test-token
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client; c=http.client.HTTPConnection('127.0.0.1',8765); c.request('GET','/mcp'); assert c.getresponse().status == 401"]
+      interval: 1s
+      timeout: 3s
+      retries: 15
+    ports:
+      - '127.0.0.1::8765'
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        printf '%s\n' test-password test-password |
+          python -m bifrost_mcp register tester --ssh-password --sudo-password
+        exec python -m bifrost_mcp serve --bind 0.0.0.0

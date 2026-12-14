@@ -1,33 +1,106 @@
 # Bifrost MCP
 
-Bifrost MCP exposes an MCP server for managing persistent interactive SSH sessions. Codex, Hermes Agent, or another MCP client can install this project locally and use it over stdio through the `bifrost-mcp` entrypoint.
+Bifrost gives agents authorized access to persistent remote shells while keeping remote login credentials outside their reach. A [session](GLOSSARY.md) is a live remote shell the agent can return to across tool calls and client reconnects.
 
-Bifrost MCP is an MCP server for bridging AI agents to remote-admin sessions. Today it supports persistent interactive SSH sessions plus bounded WinRM command-execution sessions. It uses Paramiko as its SSH client; it does not shell out to `ssh`, does not use `sshpass`, and does not assume access to host-mounted key files inside a container. SSH command execution is MCP-first and runs through the existing interactive shell session; `exec_command` is intentionally not implemented.
+## First-release contract
 
-Bifrost MCP preserves the same safety model across transports: server-side credential resolution, explicit session state, and no secret material returned to the agent.
+The first release supports SSH with Bash.
 
-## Requirements
+### Service access
 
-- Python 3.11 or newer
-- `mcp[cli]`
-- `paramiko`
-- `gopass` CLI for credential storage, installed and initialized in the same operating-system environment that runs `bifrost-mcp`
+Bifrost runs as a standalone MCP Streamable HTTP service and binds to loopback by default. Every request uses the same API token in the `Authorization: Bearer …` header. Bifrost tracks remote shells independently of MCP clients. Any authenticated caller can list and use any open session without an individual agent identity or ownership check. The session list identifies each shell by its session ID, target, and current state. See [the shared session access decision](docs/adr/0001-share-open-sessions.md).
 
-## Local Installation
+### Credentials and session creation
 
-Install Bifrost MCP in the same operating-system environment that will run the MCP client. For example, if Codex or Hermes Agent runs inside WSL, create the venv in WSL and use WSL paths. If the client runs on Windows, create a Windows venv and use Windows paths.
+A local CLI lets the user register and rotate credentials in storage inaccessible to the agent’s OS account. Registration requires one default remote username. An SSH password or key and a sudo password are optional. With neither an SSH password nor a key registered, Bifrost attempts SSH authentication with an empty password. Remote login secrets stay out of MCP arguments, results, logs, and errors.
+
+1. The agent supplies the SSH host and may supply a port. Bifrost uses the registered username and gives an actionable error if the agent supplies a conflicting username.
+2. Bifrost shows the resolved host, port, protocol, and username through MCP form elicitation. It connects only after explicit acceptance of those details. A decline, cancellation, timeout, unsupported client, disconnect before acceptance, or approval error leaves the endpoint untouched. A change to the resolved details requires fresh approval.
+3. Bifrost accepts a previously unseen SSH host key and records it for that host and port after successful login. A changed key blocks the connection until the user verifies the change and updates local trust.
+4. Bifrost returns the session once it confirms Bash is ready. Reusing that live shell requires no further session approval.
+
+### Commands and output
+
+- Commands run once in the existing Bash shell and preserve working state such as the current directory. Each shell runs one invocation at a time. An overlapping request returns a busy result. Separate sessions can run independently.
+- `run_command` waits up to 15 seconds by default. A wait of zero starts execution without waiting. The call returns early on completion or returns available command output with a continuation offset when the wait expires. Execution and output collection continue across client disconnects.
+- Output reads are immediate and repeatable. Retained output and response sizes are bounded. Offsets count Unicode code points across the session and remain stable when older output is discarded. Reads before the retained range report the earliest available offset.
+- Bifrost reports the actual exit code when Bash confirms completion. A nonzero code is a command result. If SSH drops and the outcome is uncertain, Bifrost reports the uncertainty without replaying the command. A replacement shell requires fresh approval.
+- Any authenticated caller can interrupt the active command. Bifrost preserves output and confirms readiness before accepting another command. Interrupting an idle shell leaves it alone.
+- Any authenticated caller can close a session. Closing releases the connection and may terminate active work.
+
+### Sudo cache warm-up
+
+A separate tool requests human approval through MCP form elicitation before warming the sudo cache. Other callers can use the shell while approval is pending. After acceptance, the tool reserves the same shell only if it is ready. A busy or closed shell produces an immediate result. Without acceptance, the remote sudo cache stays untouched.
+
+Warm-up validates sudo credentials without running a caller-supplied command. The sudo password stays out of tool arguments, shell history, and captured output. If no sudo password is registered, warm-up tries noninteractive validation and returns an actionable error if it fails. Later commands can use `sudo -n` subject to the remote host’s sudo policy.
+
+### Deferred decisions
+
+WinRM, WinRM domain registration, and interactive terminal input are deferred. Exact tool schemas and SSH implementation details remain open.
+
+## Run the SSH service
+
+Install the dependencies with Python 3.13 or newer. Run registration and the
+service under the same dedicated OS account. Run the MCP client under a
+different account with access to the bearer token.
+
+```sh
+python -m pip install -r requirements.txt
+python -m bifrost_mcp register REMOTE_USER --ssh-password --sudo-password
+python -m bifrost_mcp serve
+```
+
+Set `BIFROST_TOKEN` in the service environment before starting it. Configure
+your MCP client for `http://127.0.0.1:8765/mcp` with an Authorization bearer
+header and form elicitation support. Registration without flags uses an empty
+SSH password. Use `--key PATH` to import an unencrypted SSH private key. Run
+`register` again to replace the stored credentials. Use `--state-dir PATH`
+before the subcommand to select a private state directory.
+
+After independently verifying a changed host key, run
+`python -m bifrost_mcp forget-host HOST --port PORT`. The next approved login
+pins the replacement key. The SSH endpoint needs Bash and PTY support.
+Bifrost uses Bash's prompt hook and terminal settings to detect completion
+and interrupt work, so commands should preserve those settings.
+
+Password-backed `warm_sudo` validates through a dedicated SSH channel, then
+checks whether the session can use the resulting cache. This requires a
+remote policy that shares the timestamp across channels, such as
+`timestamp_type=global`. Without a stored password, the tool attempts
+noninteractive validation directly in the session.
+
+## Test the SSH service
+
+Run `python -m unittest discover -s tests -v` for the loopback handoff test.
+Run `tests/compose/run.sh` with Docker Compose and the dependencies installed
+in the active Python environment for the OpenSSH and sudo integration tests.
+The fixture uses test-only credentials and a disposable SSH endpoint.
+The two scripted clients can also run individually through
+`python tests/handoff_agent.py --help`.
+
+## Legacy installation and operation
+
+The remainder applies **only to the tracked legacy implementation**, not to the first-release contract. These commands require the source, packaging, and scripts to be present in the checkout. They were retained from the existing documentation and checked against tracked source, not executed for this documentation change. Do not restore unrelated working-tree deletions merely to follow them.
+
+### Requirements and local installation
+
+- Python 3.11 or newer.
+- Python packages `mcp[cli]`, `paramiko`, and `pywinrm`, as declared in the tracked requirements and packaging.
+- The gopass CLI and GPG, installed and initialized in the OS environment that runs the legacy Bifrost process.
+
+For legacy stdio integration, install in the same OS environment as the MCP client. If Codex or Hermes runs inside WSL, use a WSL virtualenv and WSL paths; if it runs natively on Windows, use a Windows virtualenv and Windows paths. This same-user legacy setup does not supply the planned service-user isolation boundary.
 
 WSL/Linux:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/pip install -e .
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -e .
 .venv/bin/bifrost-mcp --help
 .venv/bin/python -m bifrost_mcp --help
 ```
 
-Windows PowerShell:
+On Debian/Ubuntu, install `python3-venv` if virtualenv creation is unavailable. Windows PowerShell:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -37,23 +110,21 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m bifrost_mcp --help
 ```
 
-## Install In Codex
+### Legacy Codex registration
 
-Register the local stdio server with Codex. Prefer the installed `bifrost-mcp` console script instead of `python -m bifrost_mcp`; it avoids CLI parsing problems with dash-prefixed Python arguments in some MCP registration commands.
-
-WSL/Linux, using the WSL virtualenv:
+Use the installed console script to avoid dash-prefixed Python-argument parsing problems in MCP registration commands:
 
 ```bash
 codex mcp add bifrost -- /path/to/bifrost-mcp/.venv/bin/bifrost-mcp
 ```
 
-Windows PowerShell, using the Windows virtualenv:
+Windows PowerShell:
 
 ```powershell
 codex mcp add bifrost -- C:\path\to\bifrost-mcp\.venv\Scripts\bifrost-mcp.exe
 ```
 
-You can also edit Codex's config file directly. Use the config file for the environment where Codex runs, for example `~/.codex/config.toml` in WSL/Linux or `%USERPROFILE%\.codex\config.toml` on Windows:
+Equivalent Codex configuration belongs in the environment where Codex runs: `~/.codex/config.toml` in WSL/Linux or `%USERPROFILE%\.codex\config.toml` on Windows:
 
 ```toml
 [mcp_servers.bifrost]
@@ -61,7 +132,7 @@ command = "/path/to/bifrost-mcp/.venv/bin/bifrost-mcp"
 args = []
 ```
 
-Windows equivalent:
+Windows command-path equivalent:
 
 ```toml
 [mcp_servers.bifrost]
@@ -69,17 +140,17 @@ command = "C:\\path\\to\\bifrost-mcp\\.venv\\Scripts\\bifrost-mcp.exe"
 args = []
 ```
 
-## Install In Hermes Agent
+### Legacy Hermes Agent registration
 
-Hermes Agent has a native MCP client. Register Bifrost MCP as a stdio MCP server with the `hermes mcp add` command. Use the console script as the command and leave `--args` empty.
-
-For most users, prefer the setup helper. It creates the virtualenv, installs Bifrost, verifies `gopass`, registers the MCP server, and writes runtime path settings to Hermes MCP config rather than `.env`:
+Hermes has a native MCP client. For the legacy stdio server, the tracked setup helper creates the virtualenv, installs Bifrost, checks gopass, registers the server, and writes runtime path settings to Hermes MCP configuration rather than `.env`:
 
 ```bash
 scripts/setup-hermes-mcp.sh --profile lseng --home /home/hermes
 ```
 
-Why explicit `--home` matters: Hermes profiles, containers, systemd units, and web UIs may run MCP subprocesses with a profile-scoped or service-specific `HOME`. Bifrost credentials are stored under the operating-system account home that owns the `gopass` and GPG store. The setup helper therefore registers Bifrost with explicit environment values such as:
+The helper also accepts `--name` to change the server name. Explicit `--home` matters because profiles, containers, systemd units, and web UIs may launch MCP subprocesses with a profile-scoped or service-specific `HOME`. Use the home that owns the intended legacy gopass/GPG store. This selects a store; it does not establish first-release isolation.
+
+The helper configures the equivalent of this non-secret runtime configuration:
 
 ```yaml
 mcp_servers:
@@ -90,87 +161,61 @@ mcp_servers:
       GNUPGHOME: /home/hermes/.gnupg
 ```
 
-Do not put SSH passwords, GPG passphrases, or private keys in Hermes `.env` or `config.yaml`. `.env` is for application secrets such as API tokens; Bifrost SSH/sudo secrets belong in `gopass`, GPG agent, SSH agent, or another real secret manager.
+Do not put remote login passwords, GPG passphrases, or private keys in Hermes `.env` or `config.yaml`. Legacy Bifrost resolves them through its gopass store and GPG agent. Runtime paths such as `HOME`, `GNUPGHOME`, and an intentionally customized `PASSWORD_STORE_DIR` are configuration, not passwords; ensure the server process sees the correct paths.
 
-WSL/Linux, using the WSL virtualenv:
+Manual legacy registration, WSL/Linux:
 
 ```bash
 hermes mcp add bifrost \
   --command /path/to/bifrost-mcp/.venv/bin/bifrost-mcp
 ```
 
-Windows PowerShell, using the Windows virtualenv:
+Windows PowerShell:
 
 ```powershell
 hermes mcp add bifrost `
   --command C:\path\to\bifrost-mcp\.venv\Scripts\bifrost-mcp.exe
 ```
 
-The `hermes mcp add` command connects immediately and prompts which discovered tools to enable. Accept all tools, or choose selectively.
+Use the console script with no extra arguments. `hermes mcp add` connects for tool discovery and prompts which tools to enable; select the tools appropriate for the legacy workflow. For a named profile, apply the corresponding `hermes --profile <name> ...` prefix consistently. The active profile's config is used, not necessarily the default `~/.hermes/config.yaml`.
 
-Direct `~/.hermes/config.yaml` equivalent:
-
-```yaml
-mcp_servers:
-  bifrost:
-    command: "/path/to/bifrost-mcp/.venv/bin/bifrost-mcp"
-    args: []
-```
-
-Windows path equivalent, for a Hermes process running on Windows:
-
-```yaml
-mcp_servers:
-  bifrost:
-    command: "C:\\path\\to\\bifrost-mcp\\.venv\\Scripts\\bifrost-mcp.exe"
-    args: []
-```
-
-Verify the Hermes MCP registration:
+Verify registration:
 
 ```bash
 hermes mcp test bifrost
 hermes mcp list
 ```
 
-After adding or changing the MCP server, restart Hermes Agent or run `/reload-mcp` inside an active Hermes session. Bifrost MCP tools are exposed with Hermes' MCP prefix, for example:
+After adding or changing registration, restart Hermes or run `/reload-mcp` in the active session. Hermes prefixes discovered names, for example `mcp_bifrost_create_ssh_session` and `mcp_bifrost_run_command`. These are legacy tool names, not evidence of first-release availability. See the [Hermes MCP documentation](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) for current client configuration; Bifrost must still fail closed if the chosen client cannot perform form-mode elicitation.
 
-```text
-mcp_bifrost_create_ssh_session
-mcp_bifrost_run_command
-```
+### Running the legacy server directly
 
-## Running The MCP Server Directly
-
-Codex should use the default `stdio` transport:
+Legacy client-launched use defaults to stdio:
 
 ```bash
 bifrost-mcp --transport stdio
 ```
 
-For MCP protocol debugging, the server also supports MCP HTTP transports:
+The tracked CLI also accepts HTTP transports for local protocol debugging:
 
 ```bash
 bifrost-mcp --transport sse --host 127.0.0.1 --port 8000
 bifrost-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-Session cleanup defaults to one hour of inactivity and can be configured with either:
+The HTTP flags do not provide the required first-release authentication or isolation. Do not expose the legacy service across machines as if it implements the first-release security boundary.
+
+Legacy idle cleanup defaults to one hour of inactivity and is configurable:
 
 ```bash
 BIFROST_MCP_SESSION_IDLE_TIMEOUT_SECONDS=1800 bifrost-mcp
 bifrost-mcp --session-idle-timeout-seconds 1800
 ```
 
-## gopass Setup
 
-Bifrost MCP reads SSH and sudo secrets from `gopass`. Install and initialize `gopass` in the same operating-system environment that runs the `bifrost-mcp` server process:
+### Legacy gopass setup
 
-- If Codex or Hermes Agent launches Bifrost MCP from a WSL/Linux virtualenv, install and initialize `gopass` in WSL/Linux.
-- If Codex or Hermes Agent launches Bifrost MCP from a Windows virtualenv, install and initialize Windows `gopass` and make sure it is on that process's `PATH`.
-- Do not initialize only Windows `gopass` for a WSL/Linux MCP server, or only WSL/Linux `gopass` for a Windows MCP server.
-
-Install examples:
+Install and initialize gopass in the environment running the server. Windows gopass alone does not configure a WSL/Linux server, and WSL/Linux gopass alone does not configure a Windows server.
 
 ```bash
 # Debian/Ubuntu/WSL
@@ -184,12 +229,12 @@ brew install gopass gnupg
 ```
 
 ```powershell
-# Windows, for a Windows-native Bifrost MCP server
+# Windows-native legacy server
 winget install gopass.gopass
-# or: choco install gopass
+# Alternative: choco install gopass
 ```
 
-Initialize a password store with a GPG identity. If you do not already have a GPG key, create one first:
+Initialize with a GPG identity; skip key generation if a usable key already exists:
 
 ```bash
 gpg --full-generate-key
@@ -197,60 +242,73 @@ gpg --list-secret-keys --keyid-format=long
 gopass init <gpg-key-id-or-email>
 ```
 
-If you already have a usable GPG key, you can skip key generation and run only `gopass init <gpg-key-id-or-email>`.
-
-Verify `gopass` is ready in the Bifrost MCP runtime environment:
+Verify the runtime environment:
 
 ```bash
 command -v gopass
 gopass ls
 ```
 
-`gopass ls` must succeed before `bifrost-mcp credential ...`, `create_ssh_session`, or the sudo cache tools can resolve stored secrets.
+`gopass ls` must work before legacy credential resolution. If it works interactively but not from a client-launched server, check `PATH`, `HOME`, `GNUPGHOME`, `PASSWORD_STORE_DIR` if customized, and GPG-agent availability in the launched process. Start the client from the working shell or fix its launch environment. Restart Windows terminals/agents after installing gopass so PATH changes become visible. Do not solve unlock failures by putting passwords or passphrases in configuration or shell history.
 
-Optional sanity test:
+### Legacy credential storage and CLI
 
-```bash
-printf '%s' 'test-secret' | gopass insert -m bifrost_mcp/readme-test
-gopass show bifrost_mcp/readme-test
-gopass rm -f bifrost_mcp/readme-test
+Secret records live under `bifrost_mcp/...` in gopass. The stable user-facing credential slug is separate from the encoded storage path. Non-secret host metadata is indexed under `~/.config/bifrost_mcp/credentials.json`; default-account metadata is stored separately. The legacy store can discover existing records when rebuilding its metadata index.
+
+Slug form:
+
+```text
+<purpose>://<username>@<canonical-host>
 ```
 
-The sanity-test path is only a temporary `gopass` entry. It is not a Bifrost credential slug.
+- Purpose is `ssh`, `sudo`, or `winrm`; canonical hosts are lowercase.
+- Include `:<port>` for non-default SSH ports. WinRM omits conventional HTTP/5985 and HTTPS/5986 ports and includes other ports.
+- SSH supports password and private-key records; keys are preferred when present. Sudo and WinRM use password records.
+- Legacy WinRM MCP creation requires down-level `DOMAIN\user` usernames, not UPN `user@example.edu` usernames.
 
-If `gopass` works in an interactive shell but fails when Bifrost MCP is launched by Codex or Hermes Agent, start the MCP client from the shell where `command -v gopass` and `gopass ls` work, or update the service/desktop environment so the launched process inherits the right `PATH`, GPG agent, and password-store environment. On Windows, restart the terminal or agent after installing `gopass` so `PATH` changes are visible.
+Examples and local operator commands:
 
-## Credential Store Setup
+```bash
+# Read passwords through secure interactive prompts, not command arguments.
+# SSH password setup also offers an optional matching sudo password.
+bifrost-mcp credential add ssh://admin@example-host --password
+bifrost-mcp credential add sudo://admin@example-host --password
+bifrost-mcp credential add 'winrm://EXAMPLE\administrator@windows-host' --password
 
-Bifrost MCP requires `gopass` for SSH and sudo secrets. Secrets are managed out-of-band by the local user and are never accepted as normal MCP tool parameters. After `gopass ls` succeeds in the Bifrost MCP runtime environment, add Bifrost credentials with deterministic slugs.
+# Private key is read locally by the credential CLI.
+bifrost-mcp credential add ssh://admin@example-host --key ~/.ssh/id_ed25519
 
-Bifrost stores secret records in `gopass` under `bifrost_mcp/...`; the credential slug remains the stable user-facing identifier. Bifrost keeps only non-secret metadata in `~/.config/bifrost_mcp/credentials.json` so list/show commands do not need to read every secret.
+# Metadata only, not secret values.
+bifrost-mcp credential list --host example-host
+bifrost-mcp credential list --host example-host --json
+bifrost-mcp credential show ssh://admin@example-host
 
-### Default account
+# Remove one record type from an exact slug.
+bifrost-mcp credential remove ssh://admin@example-host --key
+bifrost-mcp credential remove ssh://admin@example-host --password
+```
 
-Configure one optional default account for every currently available transport:
+The CLI can also read passwords from piped stdin for operator automation. Do not put a real password literal into a shell command, transcript, or history. `credential add` refuses to overwrite an existing record of the same type; intentional legacy rotation requires removing that record and adding the replacement.
+
+The optional cross-transport default account is configured interactively:
 
 ```bash
 bifrost-mcp credential set-default
 ```
 
-The interactive prompt accepts a username, shared password, and SSH private key. Press Enter to leave an unset field blank; when updating an existing default, Enter preserves its current username/password/key. `credential list` always displays the configured default account separately from host-attached credential rows (and emits its non-secret metadata as `default_credential` with `--json`). `create_ssh_session` and `create_winrm_session` may omit `username` to use the default. Agents can explicitly force use of the default with `use_default_credential=True` on either session-creation tool or `warm_sudo_cache`; this bypasses any host-specific credential and requires an explicitly supplied username to match the configured default username. Without that flag, `warm_sudo_cache` uses the default password only when no host-specific `sudo://...` record exists and the SSH session username exactly matches the default username. If an SSH or WinRM connection using the default succeeds, Bifrost materializes the applicable default record as an attached per-host credential without overwriting an existing host-specific record.
+It prompts for username, shared password, and SSH private-key material. Blank fields preserve existing values when updating. `credential list` displays the default separately and includes non-secret `default_credential` metadata with `--json`. Legacy session creation can omit username to use it; `use_default_credential=True` forces it and requires an explicitly supplied username to match. Otherwise a same-user default can be used when a host-specific credential is missing. SSH creation can attach default material to a host after connecting. Legacy WinRM creation does not verify a live connection, so attached metadata is not proof that login succeeded.
 
-### GPG unlock model
 
-Bifrost intentionally does not accept raw passwords or private keys from agent-facing MCP tools. The MCP server resolves secrets server-side through `gopass`, which in turn relies on GPG. For interactive desktops and developer machines, the recommended security model is:
+### Legacy GPG unlock and troubleshooting
 
-1. Store SSH/sudo credentials in `gopass`.
-2. Warm `gpg-agent` from a real terminal when needed:
+Warm GPG agent from a real operator terminal without printing secret values:
 
-   ```bash
-   export GPG_TTY=$(tty)
-   bifrost-mcp credential unlock
-   ```
+```bash
+export GPG_TTY=$(tty)
+bifrost-mcp credential unlock
+```
 
-3. Let `gpg-agent` cache the unlock for a bounded time. You usually unlock once per cache window, not before every MCP tool call. After the TTL expires or after reboot, run `bifrost-mcp credential unlock` again.
-
-The credential unlock command decrypts one existing Bifrost credential only to warm the agent; it does not print secret values. When configured, no-argument `bifrost-mcp credential unlock` unlocks the default account first; otherwise it auto-selects one deterministic host-bound credential. Credentials encrypted to the same GPG key should then work until the cache expires. Use filters only if you need to target a specific credential:
+No-argument unlock prefers the configured default, otherwise it selects a deterministic host-bound credential. Optional filters:
 
 ```bash
 bifrost-mcp credential unlock --host example-host --user admin
@@ -258,7 +316,7 @@ bifrost-mcp credential unlock --purpose ssh
 bifrost-mcp credential unlock ssh://admin@example-host
 ```
 
-A reasonable `~/.gnupg/gpg-agent.conf` is:
+A successful decrypt can warm the same GPG key for a bounded cache window; repeat unlock after expiry or reboot as needed. An example `~/.gnupg/gpg-agent.conf` for an interactive Linux environment is:
 
 ```conf
 default-cache-ttl 1800
@@ -266,140 +324,51 @@ max-cache-ttl 7200
 pinentry-program /usr/bin/pinentry-curses
 ```
 
-Reload it with:
+Use the actual pinentry path for the host. Reload the operator's agent with:
 
 ```bash
 gpgconf --kill gpg-agent
 gpgconf --launch gpg-agent
 ```
 
-This keeps secrets encrypted at rest, requires an explicit human unlock, and limits the window in which a non-interactive MCP process can decrypt records. For unattended servers, prefer a dedicated service account and a real secret-manager integration or a tightly scoped GPG/pass store. Avoid putting GPG passphrases or SSH passwords in `.env`, shell history, or Hermes config.
+If gopass is unavailable, install it in the server's OS environment and verify its PATH. If `gopass ls` fails, initialize or unlock the intended store and fix GPG configuration. If only client-launched execution fails, check inherited runtime paths and agent access. This is the legacy GPG workflow, not a chosen first-release startup unlock model.
 
-Credential slugs are deterministic and safe to display:
+### Legacy tools and operational differences
 
-```text
-<purpose>://<username>@<canonical-host>
-```
-
-Rules:
-
-- `purpose` is `ssh`, `sudo`, or `winrm`.
-- Hosts are lowercase.
-- Include `:<port>` for non-default SSH ports. WinRM credential slugs omit the conventional HTTP/5985 and HTTPS/5986 ports; include other ports.
-- SSH credentials can have a password record, a key record, or both; key records are preferred automatically.
-- Sudo credentials are password records only.
-- WinRM usernames must use down-level `DOMAIN\user` format. UPN usernames such as `user@example.edu` are not supported.
-
-Examples:
+The tracked tools use these signatures; they are **not** the planned first-release API:
 
 ```text
-ssh://admin@example-host
-sudo://admin@example-host
-winrm://BYU\administrator@windows-host
-ssh://deploy@example-host:2222
+list_credentials(host)
+create_ssh_session(host, username=None, port=22, use_default_credential=False)
+create_winrm_session(host, username=None, port=5985, use_ssl=False, auth="ntlm", use_default_credential=False)
+list_sessions()
+close_session(session_id)
+run_command(session_id, command, timeout=30)
+read_output(session_id, clear_buffer=True)
+wait_for_output(session_id, pattern, timeout, regex=True, clear_buffer=True)
+send_input(session_id, text)
+send_control(session_id, key)
+resize_session(session_id, width, height)
+check_sudo_cache(session_id, timeout=10)
+warm_sudo_cache(session_id, timeout=10, use_default_credential=False)
+clear_sudo_cache(session_id, timeout=10)
+upload_file(session_id, local_path, remote_path, create_parents=False)
+download_file(session_id, remote_path, local_path, create_parents=False)
 ```
 
-## Credential CLI
+Older clients using `close_ssh_session` must use the tracked generic `close_session` instead. Legacy SSH session creation does not accept raw passwords or private keys through MCP, but its username/default-account parameters are not the first-release contract.
 
-Credentials are managed locally through CLI commands. These commands assume `gopass ls` succeeds in the same environment that runs `bifrost-mcp`:
 
-```bash
-# Password record: prompts securely when run from a terminal. For ssh:// slugs,
-# Bifrost also asks for an optional matching sudo password and stores it as
-# sudo://<user>@<host> when provided.
-bifrost-mcp credential add ssh://admin@example-host --password
-bifrost-mcp credential add sudo://admin@example-host --password
-bifrost-mcp credential add 'winrm://BYU\administrator@windows-host' --password
+Legacy `run_command` sends script text and a completion sentinel through the existing SSH shell. If its waiting timeout expires, it returns partial output without interrupting the command. Legacy `send_control(session_id, "ctrl-c")` requests interruption. `send_input`, `wait_for_output`, and `send_control` support SSH prompts, installers, pagers, REPLs, and other terminal interaction; supported control keys are `ctrl-c`, `ctrl-d`, `ctrl-z`, `enter`, and `escape`. These are legacy capabilities, not additions to the first-release contract. Legacy reads and command handling can clear output, unlike the planned retained range buffer.
 
-# Or read from piped stdin for scripts
-printf '%s' 'ssh-password' | bifrost-mcp credential add ssh://admin@example-host --password
 
-# Private key record under the same SSH slug
-bifrost-mcp credential add ssh://admin@example-host --key ~/.ssh/id_ed25519
+#### Legacy WinRM
 
-# Metadata only; never prints secrets. Defaults to a human-readable table;
-# use --json when scripting.
-bifrost-mcp credential list --host example-host
-bifrost-mcp credential list --host example-host --json
-bifrost-mcp credential show ssh://admin@example-host
+Only creation, `run_command`, listing, and closure are supported. Interactive input/control, resize, buffered reads/waits, sudo helpers, and SFTP return `unsupported_operation` at the MCP layer. WinRM is not an interactive SSH PTY.
 
-# Warm gpg-agent without printing the secret; use once per cache window
-bifrost-mcp credential unlock
-bifrost-mcp credential unlock ssh://admin@example-host
-bifrost-mcp credential unlock --host example-host --user admin
+`use_ssl=False` with `port=5985` is the conventional HTTP endpoint. For the conventional HTTPS endpoint, set both `use_ssl=True` and `port=5986`; the flag does not change the port automatically, and an explicitly configured HTTPS endpoint may use another port. HTTPS uses certificate validation through the runtime's trusted CA configuration. Install private-PKI issuing CAs rather than disabling verification. Use Basic authentication only with HTTPS; do not assume the legacy implementation enforces that restriction. Legacy MCP creation accepts `ntlm` or `basic`; this does not choose future WinRM authentication/TLS settings.
 
-# Remove one record type from an exact slug
-bifrost-mcp credential remove ssh://admin@example-host --key
-bifrost-mcp credential remove ssh://admin@example-host --password
-```
-
-`credential add` refuses to overwrite an existing record of the same type. Use `credential remove` first if rotation is intentional.
-
-### Troubleshooting gopass
-
-- If Bifrost reports that `gopass` is unavailable, install `gopass` in the same OS environment that runs `bifrost-mcp` and confirm `command -v gopass` works there.
-- If `gopass ls` fails, initialize the password store with `gopass init <gpg-key-id-or-email>`, unlock the store if needed, or fix the local GPG/password-store configuration.
-- If `gopass` works in a shell but not through Codex or Hermes Agent, start the client from the working shell or update the launch environment so `PATH`, GPG agent, and password-store state are available to the MCP server process.
-- If WSL/Linux and Windows are both present, initialize `gopass` in the environment whose virtualenv path was registered with Codex or Hermes Agent.
-
-## Available MCP Tools
-
-- `list_credentials(host)`: lists non-secret user metadata for one host, grouped by username.
-- `create_ssh_session(host, username, port=22, use_default_credential=False)`: opens a new interactive SSH session using stored `ssh://...` credentials. Set `use_default_credential=True` to force the configured default account.
-- `create_winrm_session(host, username, port=5985, use_ssl=False, auth="ntlm", use_default_credential=False)`: opens a WinRM session using stored `winrm://...` password credentials. Set `use_default_credential=True` to force the configured default account.
-- `send_input(session_id, text)`: sends raw text to an existing session.
-- `send_control(session_id, key)`: sends one of `ctrl-c`, `ctrl-d`, `ctrl-z`, `enter`, or `escape`.
-- `read_output(session_id, clear_buffer=True)`: reads buffered output from a session.
-- `wait_for_output(session_id, pattern, timeout, regex=True, clear_buffer=True)`: waits until buffered output matches a regex or literal.
-- `run_command(session_id, command, timeout=30)`: runs a command inside the existing transport. For SSH it uses the interactive shell and waits for a sentinel. For WinRM it executes PowerShell script text via pywinrm `run_ps()` and returns stdout/stderr/exit code.
-- `check_sudo_cache(session_id, timeout=10)`: runs `sudo -n -v` to check whether sudo is already warm.
-- `warm_sudo_cache(session_id, timeout=10, use_default_credential=False)`: derives `sudo://<session-user>@<session-host>`, sends the password server-side, and warms sudo with `sudo -S ... -v`. Set `use_default_credential=True` to force the matching configured default password.
-- `clear_sudo_cache(session_id, timeout=10)`: invalidates sudo timestamp state with `sudo -k`.
-- `upload_file(session_id, local_path, remote_path, create_parents=False)`: uploads one MCP-server-local file over SFTP without overwriting.
-- `download_file(session_id, remote_path, local_path, create_parents=False)`: downloads one remote file to an MCP-server-local destination file path without overwriting.
-- `resize_session(session_id, width, height)`: resizes the remote PTY.
-- `list_sessions()`: returns active session metadata and idle time.
-- `close_session(session_id)`: closes any SSH or WinRM session and removes it from server state.
-
-Versions before this change exposed `close_ssh_session`; clients must switch to `close_session`.
-
-## Credential-Backed SSH Flow
-
-1. Call `list_credentials(host)`.
-2. If exactly one SSH user is available, use that username. If zero or multiple SSH users are returned, ask the human which login user to use; do not guess.
-3. Call `create_ssh_session(host, username, port=22)`.
-4. Bifrost MCP derives `ssh://<username>@<canonical-host>` internally, resolves gopass records exactly, prefers key auth if present, otherwise uses password auth, and returns only non-secret session metadata.
-
-Agent-facing SSH session creation does **not** accept `password`, `auth_mode`, `private_key`, or `private_key_passphrase`.
-
-## Command Execution And Interaction
-
-Use `run_command` for ordinary non-interactive shell commands. It runs in the current interactive shell session, preserving state like `cd`, exported variables, and activated virtual environments. If a timeout occurs, Bifrost MCP returns partial output and leaves the remote command running; use `send_control(session_id, "ctrl-c")` if interruption is appropriate.
-
-Use `send_input`, `wait_for_output`, and `send_control` for prompts, installers, pagers, REPLs, and terminal programs.
-
-## WinRM Support
-
-WinRM sessions are created with stored `winrm://...` password credentials. Only down-level usernames such as `BYU\administrator` are supported; UPN usernames such as `administrator@ad.byu.edu` are rejected.
-
-```bash
-bifrost-mcp credential add 'winrm://BYU\administrator@windows-host' --password
-```
-
-```text
-create_winrm_session(host="windows-host", username="BYU\\administrator", port=5985, use_ssl=false, auth="ntlm")
-```
-
-Supported in v1:
-
-- `create_winrm_session`
-- `run_command`
-- `list_sessions`
-- `close_session`
-
-`use_ssl=False` uses HTTP, and the API's default `port=5985` matches the conventional HTTP endpoint. For the conventional HTTPS endpoint, set both `use_ssl=True` and `port=5986`; enabling SSL does not change the port automatically. HTTPS validates the target certificate through the Bifrost runtime's configured CA trust bundle/store. For private PKI, install the issuing CA there; do not bypass certificate validation. Basic authentication must only be used with `use_ssl=True`; Basic over HTTP is unsafe.
-
-When using `run_command` on a WinRM session, pass PowerShell script text directly:
+Pass PowerShell script text directly to legacy `run_command`; do not wrap it in `powershell -Command ...`, because pywinrm already supplies the PowerShell wrapper and nesting can break quoting and `$_` expansion:
 
 ```powershell
 Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' |
@@ -407,90 +376,27 @@ Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' |
   ConvertTo-Json -Compress
 ```
 
-Do not wrap it in `powershell -Command ...`. Bifrost already uses pywinrm `run_ps()`, so nesting PowerShell causes quoting foot-guns like outer-shell expansion of `$_`.
-
-Not supported in v1 for WinRM:
-
-- `send_input`
-- `send_control`
-- `resize_session`
-- `read_output`
-- `wait_for_output`
-- `check_sudo_cache`
-- `warm_sudo_cache`
-- `clear_sudo_cache`
-- `upload_file`
-- `download_file`
-
-These return structured `unsupported_operation` errors instead of pretending WinRM behaves like an interactive SSH PTY.
-
-### Operator-only real WinRM verification
-
-This is a manual operator gate, not an automated agent test. Run it only against an authorized Windows endpoint whose certificate is trusted by the Bifrost runtime:
-
-```bash
-# The prompt reads the password without echoing it.
-bifrost-mcp credential add 'winrm://BYU\administrator@windows-host' --password
-```
-
-Then make these MCP calls:
+An **operator-only manual verification**, not an automated agent test, can use an authorized Windows endpoint with a certificate trusted by the runtime. First add its credential through the secure CLI prompt, then make these legacy calls:
 
 ```text
-create_winrm_session(host="windows-host", username="BYU\\administrator", port=5986, use_ssl=true, auth="ntlm")
+create_winrm_session(host="windows-host", username="EXAMPLE\\administrator", port=5986, use_ssl=True, auth="ntlm")
 run_command(session_id="...", command="hostname")
 run_command(session_id="...", command="$PSVersionTable.PSVersion.ToString()")
 send_input(session_id="...", text="test")
 close_session(session_id="...")
 ```
 
-Verify session creation succeeds without disabling certificate validation, both commands return expected output, `send_input` returns `unsupported_operation`, and the session closes successfully. Never record the password in the command, logs, or test evidence.
+Creation alone only checks local metadata in the legacy code. Verify real connectivity with successful command results, confirm `send_input` returns `unsupported_operation`, and confirm closure. Never record the password in commands, logs, or evidence. This does not test persistent runspace state; that requires the planned PSRP backend.
 
-## Sudo Cache Warming Flow
+#### Legacy sudo and file transfer
 
-1. Optionally call `check_sudo_cache(session_id)`.
-2. If sudo needs a password, call `warm_sudo_cache(session_id)`.
-3. Bifrost MCP derives `sudo://<session-user>@<canonical-host>` internally and retrieves that password server-side. If it is absent, Bifrost uses the configured default password only when the session username exactly matches the default username. It then runs:
+For SSH sudo-cache use, optionally call `check_sudo_cache`, then `warm_sudo_cache` if needed. Bifrost resolves the same-user `sudo://...` password server-side, or a matching default password if no host-specific record exists. `use_default_credential=True` forces the matching default. Warming runs `sudo -S ... -v`; it does not enter a root shell. `clear_sudo_cache` runs `sudo -k`.
 
-```bash
-sudo -S -p '[bifrost-mcp sudo password] ' -v && printf '\n__BIFROST_MCP_SUDO_OK__\n' || printf '\n__BIFROST_MCP_SUDO_FAILED__\n'
+Legacy SFTP uploads/downloads handle files, not recursive directories, and refuse to overwrite destinations. `local_path` is local to the Bifrost server process, not necessarily the chat client. `create_parents=True` allows missing parent directories to be created; otherwise they are errors. Downloads require a full destination file path, not merely a directory:
+
+```text
+upload_file(session_id="...", local_path="/tmp/local.tgz", remote_path="/home/user/local.tgz", create_parents=False)
+download_file(session_id="...", remote_path="/var/log/app.log", local_path="/tmp/app.log", create_parents=True)
 ```
 
-This warms the sudo timestamp cache with `sudo -v`; it does not enter a root shell and does not return the sudo password.
-
-## File Transfer
-
-`local_path` is local to the Bifrost MCP server process filesystem, not necessarily the chat client. V1 supports files only, not recursive directories.
-
-Uploads and downloads refuse to overwrite destination files. Set `create_parents=True` to create missing destination parent directories; otherwise missing parents return structured errors.
-
-```python
-upload_file(session_id, "/tmp/local.tgz", "/home/user/local.tgz", create_parents=False)
-download_file(session_id, "/var/log/app.log", "/tmp/app.log", create_parents=True)
-```
-
-## Transport Architecture
-
-Bifrost currently implements SSH sessions through `SSHHandler`. Internal session storage is transport-neutral so future transports such as WinRM can register sessions with the same metadata and lifecycle shape.
-
-Future WinRM support should add a separate `WinRMHandler` that satisfies the same internal session protocol. It should not emulate a PTY unless the WinRM backend can actually support equivalent behavior; shell-like operations such as `send_input`, `wait_for_output`, and `resize_session` must either return structured `unsupported_operation` errors or be exposed through WinRM-specific tools.
-
-WinRM is not SSH-over-HTTP. Before adding tools, decide per operation:
-
-- `run_command`: likely supported as a command/script execution primitive.
-- `send_input`: likely unsupported unless an interactive shell channel is implemented.
-- `wait_for_output`: likely unnecessary for one-shot WinRM command execution.
-- `resize_session`: unsupported.
-- SFTP upload/download: requires a separate file-transfer strategy, not SFTP.
-- sudo tools: SSH/Linux-specific; do not apply to WinRM.
-
-## Host Key Handling
-
-Bifrost MCP uses Paramiko host-key handling with an accept-new policy:
-
-- first-seen hosts are added automatically
-- changed host keys still fail
-- known hosts are stored in a dedicated file under the runtime user's `~/.ssh` directory
-
-## Not Implemented In This Plan
-
-The following features remain deferred by design: host allowlist, audit logging, command mediation/policy enforcement, broad policy subsystem, additional remote-management transports, and Paramiko `exec_command`.
+These legacy operational instructions preserve existing capabilities without claiming their inclusion in Bifrost 2.0's six-tool core.
