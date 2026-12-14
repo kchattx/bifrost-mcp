@@ -1,8 +1,21 @@
+# Python bytecode and build artifacts
 __pycache__/
-__pychache__/
-.venv/
+*.py[cod]
 *.egg-info/
 build/
 dist/
+
+# Local virtual environments
+.venv/
 wsl-venv/
+
+# Local tooling and caches
 .hermes/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environment secrets; example templates may be committed
+.env
+.env.*
+!.env.example
