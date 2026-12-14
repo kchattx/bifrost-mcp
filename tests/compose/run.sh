@@ -21,7 +21,13 @@ printf '%s\n' test-password test-password |
 "${PYTHON:-python}" -m unittest discover -s tests -v
 printf '%s\n' test-password | compose exec -T bifrost python -m bifrost_mcp register tester --ssh-password
 stage no-sudo-password
+compose exec -T ssh sh -ec "sed -i 's/(root) /(root) NOPASSWD: /' /etc/sudoers.d/tester"
+stage passwordless-policy
 compose exec -T ssh sh -ec 'rm /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub'
 compose restart ssh
 compose up -d --wait
 stage untrusted_host_key
+if compose logs --no-color bifrost | grep -Eq 'test-password|wrong-password'; then
+    printf '%s\n' 'Bifrost logged a fixture credential.' >&2
+    exit 1
+fi

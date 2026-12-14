@@ -1,6 +1,7 @@
 """Persistent SSH sessions exposed over MCP Streamable HTTP."""
 
 import asyncio
+import ipaddress
 import re
 import secrets
 import shlex
@@ -14,6 +15,14 @@ from pydantic import BaseModel
 from starlette.responses import Response
 
 from .local import Credentials, HostTrust, LocalStore
+
+
+def new_marker() -> str:
+    return '\x1e' + secrets.token_hex(16) + ':'
+
+
+def prompt_hook(marker: str) -> str:
+    return f"""builtin printf '\\036{marker[1:]}%d\\037' "$?" """
 
 
 class Approval(BaseModel):
@@ -31,7 +40,11 @@ class Shell:
     exit_code: int | None = None
     closed: bool = False
     active: asyncio.Task | None = None
-    command_task: asyncio.Task | None = None
+    command_task: asyncio.Task[tuple[int | None, int]] | None = None
+    reader: asyncio.Task[None] | None = None
+    completion: asyncio.Future[tuple[int | None, int]] | None = None
+    marker: str = ''
+    previous_marker: str = ''
     start: int = field(default=0, init=False)
 
     @property
@@ -50,7 +63,8 @@ class Shell:
 
     def read(self, offset, *, end_offset=None):
         if offset < self.earliest:
-            return {'status': 'expired', 'earliest_offset': self.earliest}
+            return {'status': 'expired', 'earliest_offset': self.earliest,
+                    'session_status': self.state}
         end = self.earliest + len(self.output)
         if offset > end:
             return {'status': 'invalid_offset', 'next_offset': end}
@@ -59,45 +73,73 @@ class Shell:
         return {'status': self.state, 'offset': offset, 'output': text,
                 'next_offset': offset + len(text), 'exit_code': self.exit_code}
 
-    async def collect(self, command):
-        marker = self.prompt_marker or ('\x1e' + secrets.token_hex(16) + ':')
-        completion = re.compile(re.escape(marker) + r'([0-9]{1,3})\x1f')
+    async def drain_output(self) -> None:
         tail = ''
+        # Match complete frames and retain only an incomplete frame at the stream boundary.
+        frame = re.compile(r'(\x1e[0-9a-f]{32}:)([0-9]{1,3})\x1f')
+        incomplete = re.compile(r'\x1e(?:[0-9a-f]{0,32}|[0-9a-f]{32}:[0-9]{0,3})$')
         try:
-            if command is not None:
-                if self.prompt_marker:
-                    # Encode terminal control characters and shell quoting before sending the line.
-                    quoted = ''.join(f'\\{byte:03o}' for byte in command.encode())
-                    self.process.stdin.write(f"builtin eval -- $'{quoted}' </dev/null\n")
-                else:
-                    self.process.stdin.write(
-                        f"eval -- {shlex.quote(command)}\n"
-                        f"command printf '\\036{marker[1:]}%d\\037' \"$?\"\n"
-                    )
             while chunk := await self.process.stdout.read(4096):
                 tail += chunk
-                if match := completion.search(tail):
-                    self.append(tail[:match.start()] + tail[match.end():])
-                    self.exit_code = int(match[1])
-                    break
-                prefix = tail.rfind(marker[0])
-                if prefix >= 0 and (marker.startswith(tail[prefix:]) or
-                                    (tail[prefix:].startswith(marker) and
-                                     len(tail) - prefix <= len(marker) + 3)):
-                    self.append(tail[:prefix])
-                    tail = tail[prefix:]
+                start = 0
+                for match in frame.finditer(tail):
+                    frame_marker = match[1]
+                    if frame_marker not in (self.marker, self.previous_marker):
+                        continue
+                    self.append(tail[start:match.start()])
+                    if (frame_marker == self.marker and self.completion
+                            and not self.completion.done()):
+                        self.exit_code = int(match[2])
+                        self.completion.set_result((self.exit_code, self.earliest + len(self.output)))
+                    start = match.end()
+                tail = tail[start:]
+                pending = incomplete.search(tail)
+                if pending:
+                    self.append(tail[:pending.start()])
+                    tail = pending[0]
                 else:
                     self.append(tail)
                     tail = ''
-            else:
-                self.append(tail)
-                self.connection.close()
+            # OpenSSH can send the exit status after stdout EOF.
+            async with asyncio.timeout(1):
+                await self.process.wait_closed()
         except (OSError, asyncssh.Error):
+            pass
+        finally:
             self.append(tail)
+            status = self.process.exit_status
+            if status is not None and status >= 0:
+                self.closed = True
             self.connection.close()
-        return self.exit_code, self.earliest + len(self.output)
+            if self.completion and not self.completion.done():
+                self.exit_code = status if status is not None and status >= 0 else None
+                self.completion.set_result((self.exit_code, self.earliest + len(self.output)))
 
-    def launch(self, command):
+    async def collect(self, command: str | None) -> tuple[int | None, int]:
+        self.previous_marker = self.marker
+        self.marker = self.prompt_marker if command is None and self.prompt_marker else new_marker()
+        completion: asyncio.Future[tuple[int | None, int]] = asyncio.get_running_loop().create_future()
+        self.completion = completion
+        if self.reader is None:
+            self.reader = asyncio.create_task(self.drain_output())
+        try:
+            if command is not None:
+                if self.prompt_marker:
+                    # Escape terminal control characters and shell quoting before writing the line.
+                    quoted = ''.join(f'\\{byte:03o}' for byte in command.encode())
+                    hook = shlex.quote(prompt_hook(self.marker))
+                    self.process.stdin.write(
+                        f"PROMPT_COMMAND={hook}; builtin eval -- $'{quoted}' </dev/null\n"
+                    )
+                else:
+                    self.process.stdin.write(
+                        f"eval -- {shlex.quote(command)}\n{prompt_hook(self.marker)}\n"
+                    )
+        except (OSError, asyncssh.Error):
+            self.connection.close()
+        return await asyncio.shield(completion)
+
+    def launch(self, command: str | None) -> asyncio.Task[tuple[int | None, int]]:
         self.start = self.earliest + len(self.output)
         self.exit_code = None
         self.command_task = asyncio.create_task(self.collect(command))
@@ -107,8 +149,9 @@ class Shell:
     async def close(self):
         self.closed = True
         self.connection.close()
-        if self.active:
-            await asyncio.gather(self.active, return_exceptions=True)
+        tasks = [task for task in (self.active, self.reader) if task is not None]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.connection.wait_closed()
 
 
@@ -142,9 +185,17 @@ def create_app(token: str, username: str = '', password: str = '', *,
     @mcp.tool(structured_output=True)
     async def create_ssh_session(host: str, ctx: Context, port: int = 22,
                                  username_override: str | None = None) -> dict[str, object]:
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', host) or not 1 <= port <= 65535:
+        if not 1 <= port <= 65535:
             return {'status': 'invalid_target'}
-        host = host.lower()
+        if ':' in host:
+            try:
+                host = ipaddress.IPv6Address(host).compressed
+            except ValueError:
+                return {'status': 'invalid_target'}
+        elif re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', host):
+            host = host.lower()
+        else:
+            return {'status': 'invalid_target'}
         try:
             registered = credentials()
         except (OSError, ValueError, TypeError):
@@ -175,9 +226,8 @@ def create_app(token: str, username: str = '', password: str = '', *,
                     host_key = conn.get_server_host_key()
                     if host_key is None or not store.pin(host, port, host_key):
                         raise asyncssh.HostKeyNotVerifiable('Host key changed during enrollment')
-                    nonce = secrets.token_hex(16)
-                    marker = '\x1e' + nonce + ':'
-                    hook = f"""builtin printf '\\036{nonce}:%d\\037' "$?" """
+                    marker = new_marker()
+                    hook = prompt_hook(marker)
                     launch = (
                         'stty -echo -echonl -onlcr -icanon; '
                         'exec env HISTFILE=/dev/null PS1= PS2= TERM=dumb '
@@ -193,7 +243,7 @@ def create_app(token: str, username: str = '', password: str = '', *,
                                                      stderr=asyncssh.STDOUT, errors='replace')
                     shell = Shell(conn, proc, target)
                     await shell.launch(':')
-                if shell.exit_code != 0:
+                if shell.state != 'ready' or shell.exit_code != 0:
                     return {'status': 'shell_not_ready'}
             sid = secrets.token_hex(16)
             sessions[sid] = shell

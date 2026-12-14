@@ -1,6 +1,7 @@
 """Private local credential storage and persistent SSH host pins."""
 
 import hashlib
+import ipaddress
 import json
 import os
 import stat
@@ -56,7 +57,8 @@ class LocalStore:
         self._write(self.directory / 'credentials.json', json.dumps(asdict(credentials)), replace=True)
 
     def _host_path(self, host: str, port: int) -> Path:
-        endpoint = hashlib.sha256(f'[{host}]:{port}'.encode()).hexdigest()
+        normalized = ipaddress.IPv6Address(host).compressed if ':' in host else host.lower()
+        endpoint = hashlib.sha256(f'[{normalized}]:{port}'.encode()).hexdigest()
         return self.directory / f'host-{endpoint}.pub'
 
     def pin(self, host: str, port: int, key: asyncssh.SSHKey) -> bool:

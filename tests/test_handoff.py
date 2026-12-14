@@ -1,28 +1,11 @@
 import asyncio
 import socket
 import unittest
-from contextlib import asynccontextmanager
 
 import asyncssh
 import httpx2
 import uvicorn
-from mcp import ClientSession, types
-from mcp.client.streamable_http import streamable_http_client
-
-
-@asynccontextmanager
-async def client(url, action='accept', token='test-token'):
-    async def approve(context, params):
-        assert 'tester' in params.message and '127.0.0.1' in params.message
-        if action == 'accept':
-            return types.ElicitResult(action='accept', content={})
-        return types.ElicitResult(action='decline')
-
-    async with httpx2.AsyncClient(headers={'Authorization': f'Bearer {token}'}) as http:
-        async with streamable_http_client(url, http_client=http) as (rx, tx):
-            async with ClientSession(rx, tx, elicitation_callback=approve) as session:
-                await session.initialize()
-                yield session
+from handoff_agent import agent_a, agent_b, call, client
 
 
 class Handoff(unittest.IsolatedAsyncioTestCase):
@@ -102,35 +85,26 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                 await endpoint.wait_closed()
 
     async def exercise(self, url, port, connections):
-        async def call(session, name, **arguments):
-            result = await session.call_tool(name, arguments)
-            self.assertFalse(result.is_error, result.content)
-            return result.structured_content
-
         async with httpx2.AsyncClient() as http:
             self.assertEqual((await http.post(url)).status_code, 401)
+            wrong = await http.post(url, headers={'Authorization': 'Bearer wrong-token'})
+            self.assertEqual(wrong.status_code, 401)
         target = {'host': '127.0.0.1', 'port': port}
         async with client(url, 'decline') as a:
             self.assertEqual((await call(a, 'create_ssh_session', **target))['status'], 'not_approved')
         self.assertEqual(connections, [])
+        received = asyncio.Event()
+        async with client(url, 'disconnect', approval_received=received) as a:
+            request = asyncio.create_task(call(a, 'create_ssh_session', **target))
+            try:
+                await asyncio.wait_for(received.wait(), timeout=5)
+            finally:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+        self.assertEqual(connections, [])
         async with client(url) as a:
-            sid = (await call(a, 'create_ssh_session', **target))['session_id']
-            setup = await call(a, 'run_command', session_id=sid, command='cd /tmp; value=kept')
-            self.assertEqual(setup['exit_code'], 0)
-            started = await call(a, 'run_command', session_id=sid,
-                                 command="printf 'first🌉'; sleep 1; printf 'second'; false", wait=0)
-            self.assertEqual(started['status'], 'running')
+            created = await agent_a(a, **target)
+            self.assertIn('session_id', created, created)
         async with client(url) as b:
-            self.assertEqual((await call(b, 'list_sessions'))['sessions'][0]['session_id'], sid)
-            while True:
-                result = await call(b, 'read_output', session_id=sid, offset=started['offset'])
-                if result['status'] != 'running':
-                    break
-                await asyncio.sleep(0.02)
-            self.assertEqual(result['output'], 'first🌉second')
-            self.assertEqual(result['exit_code'], 1)
-            self.assertEqual(result, await call(b, 'read_output', session_id=sid, offset=started['offset']))
-            follow = await call(b, 'run_command', session_id=sid, command='printf "%s:%s" "$PWD" "$value"')
-            self.assertEqual(follow['output'], '/tmp:kept')
-            self.assertEqual((await call(b, 'close_session', session_id=sid))['status'], 'closed')
+            self.assertEqual(await agent_b(b), {'status': 'closed'})
         self.assertEqual(len(connections), 1)
