@@ -3,9 +3,8 @@ import socket
 import unittest
 
 import asyncssh
-import httpx2
 import uvicorn
-from handoff_agent import agent_a, agent_b, call, client
+from handoff_agent import agent_a, agent_b, call, client, unauthorized_call
 
 
 class Handoff(unittest.IsolatedAsyncioTestCase):
@@ -85,24 +84,17 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                 await endpoint.wait_closed()
 
     async def exercise(self, url, port, connections):
-        async with httpx2.AsyncClient() as http:
-            self.assertEqual((await http.post(url)).status_code, 401)
-            wrong = await http.post(url, headers={'Authorization': 'Bearer wrong-token'})
-            self.assertEqual(wrong.status_code, 401)
         target = {'host': '127.0.0.1', 'port': port}
-        async with client(url, 'decline') as a:
-            self.assertEqual((await call(a, 'create_ssh_session', **target))['status'], 'not_approved')
-        self.assertEqual(connections, [])
-        received = asyncio.Event()
-        async with client(url, 'disconnect', approval_received=received) as a:
-            request = asyncio.create_task(call(a, 'create_ssh_session', **target))
-            try:
-                await asyncio.wait_for(received.wait(), timeout=5)
-            finally:
-                request.cancel()
-                await asyncio.gather(request, return_exceptions=True)
+        for token in (None, 'wrong-token'):
+            await unauthorized_call(url, token, 'create_ssh_session', **target)
         self.assertEqual(connections, [])
         async with client(url) as a:
+            for invalid in ({'host': 'invalid host'}, {'port': 65536}):
+                result = await call(a, 'create_ssh_session', **(target | invalid))
+                self.assertEqual(result['status'], 'invalid_target')
+            result = await call(a, 'create_ssh_session', **target, username_override='other')
+            self.assertEqual(result['status'], 'username_conflict')
+            self.assertEqual(connections, [])
             created = await agent_a(a, **target)
             self.assertIn('session_id', created, created)
         async with client(url) as b:

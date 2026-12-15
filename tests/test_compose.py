@@ -3,15 +3,13 @@ import os
 import uuid
 import unittest
 
-from handoff_agent import agent_a, agent_b, call, client
+from handoff_agent import agent_a, agent_b, call, client, unauthorized_call
 
 
 @unittest.skipUnless(os.environ.get('BIFROST_TEST_URL'), 'Requires the Compose SSH endpoint')
 class ComposeIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_handoff(self):
         url = os.environ['BIFROST_TEST_URL']
-        async with client(url, 'decline') as session:
-            self.assertEqual(await agent_a(session, 'ssh', 22), {'status': 'not_approved'})
         async with client(url) as session:
             created = await agent_a(session, 'ssh', 22)
             self.assertIn('session_id', created, created)
@@ -19,28 +17,45 @@ class ComposeIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await agent_b(session),
                              {'status': 'closed'})
 
-    async def test_close_during_sudo_approval(self):
+    async def test_rejected_warmups_leave_cache_cold(self):
         url = os.environ['BIFROST_TEST_URL']
-        received, release = asyncio.Event(), asyncio.Event()
-        async with client(url, approval_received=received, approval_release=release) as approver:
-            async with client(url) as owner:
-                sid = (await call(owner, 'create_ssh_session', host='ssh'))['session_id']
-                pending = asyncio.create_task(call(approver, 'warm_sudo', session_id=sid))
+        async with client(url) as session:
+            created = await call(session, 'create_ssh_session', host='ssh')
+            self.assertEqual(created['status'], 'ready', created)
+            sid = created['session_id']
+
+            async def run(command, wait=15):
+                return await call(session, 'run_command', session_id=sid, command=command, wait=wait)
+
+            try:
+                self.assertEqual((await run('sudo -k'))['exit_code'], 0)
+                for token in (None, 'wrong-token'):
+                    await unauthorized_call(url, token, 'warm_sudo', session_id=sid)
+                self.assertEqual((await run('sudo -n /usr/bin/id -u'))['exit_code'], 1)
+
+                self.assertEqual((await run('sleep 60', wait=0))['status'], 'running')
+                async with asyncio.timeout(5):
+                    busy = await call(session, 'warm_sudo', session_id=sid)
+                self.assertEqual(busy['status'], 'busy', busy)
+                interrupted = await call(session, 'interrupt_session', session_id=sid)
+                self.assertEqual(interrupted['status'], 'ready', interrupted)
+                self.assertEqual((await run('sudo -n /usr/bin/id -u'))['exit_code'], 1)
+
+                self.assertEqual((await run('exit 0'))['status'], 'closed')
+                async with asyncio.timeout(5):
+                    closed = await call(session, 'warm_sudo', session_id=sid)
+                self.assertEqual(closed['status'], 'closed', closed)
+                observer = await call(session, 'create_ssh_session', host='ssh')
+                self.assertEqual(observer['status'], 'ready', observer)
+                observer_id = observer['session_id']
                 try:
-                    await asyncio.wait_for(received.wait(), timeout=5)
-                    command = await call(owner, 'run_command', session_id=sid,
-                                         command='sleep 60', wait=0)
-                    self.assertEqual(command['status'], 'running')
-                    results = await asyncio.gather(
-                        call(owner, 'close_session', session_id=sid),
-                        call(owner, 'close_session', session_id=sid),
-                    )
-                    self.assertCountEqual([result['status'] for result in results],
-                                          ['closed', 'not_found'])
+                    cache = await call(session, 'run_command', session_id=observer_id,
+                                       command='sudo -n /usr/bin/id -u')
+                    self.assertEqual(cache['exit_code'], 1, cache)
                 finally:
-                    release.set()
-                    result = await asyncio.wait_for(pending, timeout=5)
-                self.assertEqual(result['status'], 'closed', result)
+                    await call(session, 'close_session', session_id=observer_id)
+            finally:
+                await call(session, 'close_session', session_id=sid)
 
     async def test_commands_and_sudo(self):
         url = os.environ['BIFROST_TEST_URL']
@@ -88,10 +103,7 @@ class ComposeIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await call(session, 'read_output', session_id=sid,
                                              offset=initial['offset']))['status'], 'expired')
                 self.assertEqual((await run('sudo -k'))['exit_code'], 0)
-                async with client(url, 'decline') as declined:
-                    self.assertEqual((await call(declined, 'warm_sudo', session_id=sid))['status'],
-                                     'not_approved')
-                self.assertNotEqual((await run('sudo -n /usr/bin/id -u'))['exit_code'], 0)
+                self.assertEqual((await run('sudo -n /usr/bin/id -u'))['exit_code'], 1)
                 self.assertEqual((await call(session, 'warm_sudo', session_id=sid))['status'], 'ready')
                 privileged = await run('sudo -n /usr/bin/id -u')
                 self.assertEqual(privileged['output'], '0\n')
