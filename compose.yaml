@@ -1,0 +1,14 @@
+services:
+  bifrost:
+    build: .
+    user: "${BIFROST_UID:?Set BIFROST_UID to the state directory owner}:${BIFROST_GID:?Set BIFROST_GID to the state directory group}"
+    environment:
+      BIFROST_TOKEN: "${BIFROST_TOKEN:?Set BIFROST_TOKEN in .env}"
+    ports:
+      - "127.0.0.1:${BIFROST_PORT:-8765}:8765"
+    volumes:
+      - type: bind
+        source: "${BIFROST_STATE_DIR:-${HOME}/.bifrost}"
+        target: /state
+        bind:
+          create_host_path: false

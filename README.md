@@ -71,6 +71,27 @@ remote policy that shares the timestamp across channels, such as
 `timestamp_type=global`. Without a stored password, the tool attempts
 noninteractive validation directly in the session.
 
+## Run with Docker Compose
+
+Register credentials on the host first using the CLI above. Compose mounts
+the existing state directory and runs the container as its owner, so the
+same credentials and SSH host pins work in both modes.
+
+Copy `.env.example` to `.env`, set `BIFROST_UID` and `BIFROST_GID` from
+`id -u` and `id -g`, and set `BIFROST_TOKEN` to a generated token.
+Restrict access with `chmod 600 .env`. Compose reads it automatically.
+
+```sh
+docker compose up --build -d
+docker compose logs bifrost
+```
+
+The MCP endpoint is `http://127.0.0.1:8765/mcp`. Configure the client with
+the bearer token from `.env`. Set `BIFROST_PORT` in that file to change the
+host port or `BIFROST_STATE_DIR` to mount a different state directory.
+Run `docker compose down` to stop the service. The state directory stays
+on the host.
+
 ## Test the SSH service
 
 Run `python -m unittest discover -s tests -v` for the loopback handoff test.
