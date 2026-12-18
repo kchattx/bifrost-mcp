@@ -41,8 +41,9 @@ WinRM, WinRM domain registration, and interactive terminal input are deferred. E
 
 ## Install the SSH service with systemd
 
-See [the systemd install guide](docs/systemd-install.md) for preparing a release,
-registering credentials, and replacing an existing install.
+From a trusted checkout on a Linux systemd host, run `bash install.sh` as your
+regular user. See [the systemd install guide](docs/systemd-install.md) for
+prerequisites, credential registration, and replacement behavior.
 
 ## Run the SSH service
 

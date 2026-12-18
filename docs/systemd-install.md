@@ -1,5 +1,13 @@
 # Install Bifrost MCP with systemd
 
+From a trusted release checkout, run `bash install.sh` as your regular user.
+The script builds the wheelhouse and launcher, then asks before invoking `sudo`.
+If it prints a registration command, run that command and then run
+`bash install.sh` again. You can remove the temporary launcher from the first
+run after registration. Keep the final token printed on stdout private.
+
+## Manual invocation
+
 Use a Linux systemd host with `/usr/bin/python3` (3.13 or newer) and its venv/pip support. Obtain the release wheel and its dependency wheelhouse for that Python version and platform. To prepare a wheelhouse from a trusted release checkout on a matching build machine, run `python3 -m pip wheel --only-binary=:all: --wheel-dir wheelhouse .` as an unprivileged user. Use a clean wheelhouse per release, with one wheel per distribution.
 
 Install the release CLI into a non-editable launcher venv at an absolute path that the service account can traverse and read (including the wheel files if needed for subsequent installation). For example, from a shared release directory:
