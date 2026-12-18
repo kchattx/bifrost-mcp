@@ -39,6 +39,11 @@ Warm-up validates sudo credentials without running a caller-supplied command. Th
 
 WinRM, WinRM domain registration, and interactive terminal input are deferred. Exact tool schemas and SSH implementation details remain open.
 
+## Install the SSH service with systemd
+
+See [the systemd install guide](docs/systemd-install.md) for preparing a release,
+registering credentials, and replacing an existing install.
+
 ## Run the SSH service
 
 Install the dependencies with Python 3.13 or newer. Run registration and the
@@ -48,10 +53,14 @@ different account with access to the bearer token.
 ```sh
 python -m pip install -r requirements.txt
 python -m bifrost_mcp register REMOTE_USER --ssh-password --sudo-password
+cp -n .env.example .env
+# Set BIFROST_TOKEN in .env before starting the service.
 python -m bifrost_mcp serve
 ```
 
-Set `BIFROST_TOKEN` in the service environment before starting it. Configure
+`serve` reads `BIFROST_TOKEN` from `.env` in its working directory using an
+unquoted `BIFROST_TOKEN=value` line. The service environment takes precedence.
+Keep `.env` private. Configure
 your MCP client for `http://127.0.0.1:8765/mcp` with an Authorization bearer
 header. Configure any tool permission prompts in the client harness.
 Registration without flags uses an empty SSH password. Use `--key PATH` to
