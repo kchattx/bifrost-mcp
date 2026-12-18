@@ -8,11 +8,11 @@ import shlex
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-import asyncssh
 from mcp.server import MCPServer
 from starlette.responses import Response
 
 from .local import Credentials, HostTrust, LocalStore
+from .ssh import asyncssh, import_private_key
 
 
 def new_marker() -> str:
@@ -193,7 +193,7 @@ def create_app(token: str, username: str = '', password: str = '', *,
         conn = None
         try:
             trust = HostTrust(store, host, port) if store else None
-            key = asyncssh.import_private_key(registered.private_key) if registered.private_key else None
+            key = import_private_key(registered.private_key) if registered.private_key else None
             async with asyncio.timeout(10):
                 conn = await asyncssh.connect(
                     host, port, config=None, username=login, agent_path=None,
@@ -202,6 +202,7 @@ def create_app(token: str, username: str = '', password: str = '', *,
                     password=None if key else (registered.password or ''),
                     client_keys=[key] if key else [],
                     preferred_auth='publickey' if key else 'password',
+                    server_host_key_algs='-ssh-dss*', signature_algs='-ssh-dss*',
                     keepalive_interval=15, keepalive_count_max=3,
                 )
                 if store:

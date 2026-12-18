@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import asyncssh
+from .ssh import asyncssh
 
 
 @dataclass(frozen=True)

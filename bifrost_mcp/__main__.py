@@ -7,11 +7,11 @@ import re
 import socket
 from pathlib import Path
 
-import asyncssh
 import uvicorn
 
 from .local import Credentials, LocalStore
 from .restart import create_app
+from .ssh import asyncssh, import_private_key
 
 
 def _serve_token() -> str:
@@ -73,7 +73,7 @@ def main() -> None:
                 parser.error('Specify a valid SSH username.')
             key = args.key.read_text() if args.key else None
             if key is not None:
-                asyncssh.import_private_key(key)
+                import_private_key(key)
             password = getpass.getpass('SSH password: ') if args.ssh_password else None
             sudo_password = getpass.getpass('Sudo password: ') if args.sudo_password else None
             store.register(Credentials(args.username, password, key, sudo_password))

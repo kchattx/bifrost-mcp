@@ -65,7 +65,8 @@ Keep `.env` private. Configure
 your MCP client for `http://127.0.0.1:8765/mcp` with an Authorization bearer
 header. Configure any tool permission prompts in the client harness.
 Registration without flags uses an empty SSH password. Use `--key PATH` to
-import an unencrypted SSH private key. Run `register` again to replace the
+import an unencrypted SSH private key. DSA (`ssh-dss`) is not supported for
+client or host keys; use Ed25519, ECDSA, or RSA instead. Run `register` again to replace the
 stored credentials. Use `--state-dir PATH` before the subcommand to select
 a private state directory.
 
