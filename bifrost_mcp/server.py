@@ -5,6 +5,7 @@ import ipaddress
 import re
 import secrets
 import shlex
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -150,7 +151,8 @@ class Shell:
 
 
 def create_app(token: str, username: str = '', password: str = '', *,
-               known_hosts: bytes | None = None, store: LocalStore | None = None):
+               known_hosts: bytes | None = None, store: LocalStore | None = None,
+               systemd: bool = False):
     if not token or (store is None and (not username or not known_hosts)):
         raise ValueError('A token and credential configuration are required.')
 
@@ -233,7 +235,13 @@ def create_app(token: str, username: str = '', password: str = '', *,
             conn = None  # ownership transferred to the service
             return {'status': 'ready', 'session_id': sid}
         except asyncssh.HostKeyNotVerifiable:
-            return {'status': 'untrusted_host_key', 'message': 'Verify the key change locally, then use forget-host before retrying.'}
+            message = 'Tell the operator to verify the new SSH host-key fingerprint independently before retrying.'
+            if store is not None:
+                command = ['sudo', '-u', 'bifrost-mcp', '--'] if systemd else []
+                command += [sys.executable, '-I', '-m', 'bifrost_mcp'] if systemd else [sys.executable, '-m', 'bifrost_mcp']
+                command += ['--state-dir', str(store.directory.absolute()), 'forget-host', host, '--port', str(port)]
+                message += ' Only if verified, ask the operator to run this on the Bifrost host and then retry: ' + shlex.join(command)
+            return {'status': 'untrusted_host_key', 'message': message}
         except (TimeoutError, OSError, ValueError, TypeError, asyncssh.Error, asyncssh.KeyImportError):
             return {'status': 'connection_failed'}
         finally:

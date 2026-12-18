@@ -10,7 +10,7 @@ from pathlib import Path
 import uvicorn
 
 from .local import Credentials, LocalStore
-from .restart import create_app
+from .server import create_app
 from .ssh import asyncssh, import_private_key
 
 
@@ -89,7 +89,7 @@ def main() -> None:
             if not token or not token.isascii() or any(char.isspace() for char in token):
                 parser.error('Set BIFROST_TOKEN in the environment or .env to a nonempty ASCII bearer token.')
             store.load()
-            _serve(create_app(token, store=store), host=args.bind, port=args.port,
+            _serve(create_app(token, store=store, systemd=args.systemd_notify), host=args.bind, port=args.port,
                    notify=args.systemd_notify)
     except (OSError, ValueError, TypeError, asyncssh.Error, asyncssh.KeyImportError):
         parser.exit(1, 'Unable to access Bifrost state or import the SSH key. Check local permissions and configuration.\n')

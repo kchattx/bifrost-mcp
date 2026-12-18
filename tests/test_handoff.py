@@ -10,7 +10,7 @@ from handoff_agent import agent_a, agent_b, call, client, unauthorized_call
 class Handoff(unittest.IsolatedAsyncioTestCase):
     async def test_denial_and_handoff(self):
         try:
-            from bifrost_mcp.restart import create_app
+            from bifrost_mcp.server import create_app
         except ModuleNotFoundError as exc:
             self.fail(f'Restart service missing: {exc}')
 

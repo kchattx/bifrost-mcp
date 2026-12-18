@@ -116,6 +116,9 @@ class ComposeFixtureStages(unittest.IsolatedAsyncioTestCase):
             created = await call(session, 'create_ssh_session', host='ssh')
             if expected not in ('no-sudo-password', 'passwordless-policy'):
                 self.assertEqual(created['status'], expected, created)
+                if expected == 'untrusted_host_key':
+                    self.assertIn('verify the new SSH host-key fingerprint', created['message'])
+                    self.assertIn('forget-host ssh --port 22', created['message'])
                 return
             self.assertEqual(created['status'], 'ready', created)
             sid = created['session_id']
