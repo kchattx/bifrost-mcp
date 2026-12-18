@@ -6,27 +6,28 @@ import os
 from contextlib import asynccontextmanager
 
 import httpx2
-from mcp import ClientSession, types
+from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 
 @asynccontextmanager
-async def client(url, action='accept', token='test-token', *, approval_received=None,
-                 approval_release=None):
-    async def approve(context, params):
-        if approval_received:
-            approval_received.set()
-        if approval_release:
-            await approval_release.wait()
-        if action == 'disconnect':
-            await asyncio.Event().wait()
-        return types.ElicitResult(action=action, content={} if action == 'accept' else None)
-
+async def client(url, token='test-token'):
     async with httpx2.AsyncClient(headers={'Authorization': f'Bearer {token}'}) as http:
         async with streamable_http_client(url, http_client=http) as (rx, tx):
-            async with ClientSession(rx, tx, elicitation_callback=approve) as session:
+            async with ClientSession(rx, tx) as session:
                 await session.initialize()
                 yield session
+
+
+async def unauthorized_call(url, token, name, **arguments):
+    headers = {'Accept': 'application/json, text/event-stream'}
+    if token is not None:
+        headers['Authorization'] = f'Bearer {token}'
+    request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+               'params': {'name': name, 'arguments': arguments}}
+    async with httpx2.AsyncClient() as http:
+        response = await http.post(url, headers=headers, json=request)
+    assert response.status_code == 401, response.status_code
 
 
 async def call(session, name, **arguments):
@@ -75,7 +76,6 @@ async def agent_b(session, sid=None, offset=0):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', required=True)
-    parser.add_argument('--action', choices=('accept', 'decline', 'cancel', 'disconnect'), default='accept')
     agents = parser.add_subparsers(dest='agent', required=True)
     first = agents.add_parser('a')
     first.add_argument('host')
@@ -84,18 +84,9 @@ async def main():
     second.add_argument('--session-id')
     second.add_argument('--offset', type=int, default=0)
     args = parser.parse_args()
-    received = asyncio.Event()
-    async with client(args.url, args.action, os.environ['BIFROST_TOKEN'],
-                      approval_received=received) as session:
+    async with client(args.url, os.environ['BIFROST_TOKEN']) as session:
         if args.agent == 'b':
             print(await agent_b(session, args.session_id, args.offset))
-        elif args.action == 'disconnect':
-            task = asyncio.create_task(agent_a(session, args.host, args.port))
-            try:
-                await asyncio.wait_for(received.wait(), timeout=10)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
         else:
             print(await agent_a(session, args.host, args.port))
 

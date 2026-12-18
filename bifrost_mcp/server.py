@@ -5,16 +5,15 @@ import ipaddress
 import re
 import secrets
 import shlex
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-import asyncssh
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
-from pydantic import BaseModel
 from starlette.responses import Response
 
 from .local import Credentials, HostTrust, LocalStore
+from .ssh import asyncssh, import_private_key
 
 
 def new_marker() -> str:
@@ -23,10 +22,6 @@ def new_marker() -> str:
 
 def prompt_hook(marker: str) -> str:
     return f"""builtin printf '\\036{marker[1:]}%d\\037' "$?" """
-
-
-class Approval(BaseModel):
-    pass
 
 
 @dataclass
@@ -156,20 +151,13 @@ class Shell:
 
 
 def create_app(token: str, username: str = '', password: str = '', *,
-               known_hosts: bytes | None = None, store: LocalStore | None = None):
+               known_hosts: bytes | None = None, store: LocalStore | None = None,
+               systemd: bool = False):
     if not token or (store is None and (not username or not known_hosts)):
         raise ValueError('A token and credential configuration are required.')
 
     def credentials():
         return store.load() if store else Credentials(username, password)
-
-    async def approved(ctx: Context, message: str) -> bool:
-        try:
-            async with asyncio.timeout(60):
-                answer = await ctx.elicit(message, Approval)
-        except Exception:
-            return False
-        return answer.action == 'accept' and answer.data is not None
 
     sessions: dict[str, Shell] = {}
 
@@ -183,7 +171,7 @@ def create_app(token: str, username: str = '', password: str = '', *,
     mcp = MCPServer('Bifrost', lifespan=lifespan)
 
     @mcp.tool(structured_output=True)
-    async def create_ssh_session(host: str, ctx: Context, port: int = 22,
+    async def create_ssh_session(host: str, port: int = 22,
                                  username_override: str | None = None) -> dict[str, object]:
         if not 1 <= port <= 65535:
             return {'status': 'invalid_target'}
@@ -199,19 +187,15 @@ def create_app(token: str, username: str = '', password: str = '', *,
         try:
             registered = credentials()
         except (OSError, ValueError, TypeError):
-            return {'status': 'credentials_unavailable'}
+            return {'status': 'credentials_unavailable', 'message': 'Check local credential registration and permissions.'}
         login = registered.username
         if username_override not in (None, login):
             return {'status': 'username_conflict', 'message': 'Omit the override or use the registered username.'}
-        if not await approved(ctx, f'Open SSH to [{host}]:{port} as {login}?'):
-            return {'status': 'not_approved'}
         target = {'host': host, 'port': port, 'protocol': 'ssh', 'username': login}
         conn = None
         try:
-            if registered != credentials():
-                return {'status': 'credentials_changed', 'message': 'Retry to request fresh approval.'}
             trust = HostTrust(store, host, port) if store else None
-            key = asyncssh.import_private_key(registered.private_key) if registered.private_key else None
+            key = import_private_key(registered.private_key) if registered.private_key else None
             async with asyncio.timeout(10):
                 conn = await asyncssh.connect(
                     host, port, config=None, username=login, agent_path=None,
@@ -220,6 +204,7 @@ def create_app(token: str, username: str = '', password: str = '', *,
                     password=None if key else (registered.password or ''),
                     client_keys=[key] if key else [],
                     preferred_auth='publickey' if key else 'password',
+                    server_host_key_algs='-ssh-dss*', signature_algs='-ssh-dss*',
                     keepalive_interval=15, keepalive_count_max=3,
                 )
                 if store:
@@ -250,7 +235,13 @@ def create_app(token: str, username: str = '', password: str = '', *,
             conn = None  # ownership transferred to the service
             return {'status': 'ready', 'session_id': sid}
         except asyncssh.HostKeyNotVerifiable:
-            return {'status': 'untrusted_host_key', 'message': 'Verify the key change locally, then use forget-host before retrying.'}
+            message = 'Tell the operator to verify the new SSH host-key fingerprint independently before retrying.'
+            if store is not None:
+                command = ['sudo', '-u', 'bifrost-mcp', '--'] if systemd else []
+                command += [sys.executable, '-I', '-m', 'bifrost_mcp'] if systemd else [sys.executable, '-m', 'bifrost_mcp']
+                command += ['--state-dir', str(store.directory.absolute()), 'forget-host', host, '--port', str(port)]
+                message += ' Only if verified, ask the operator to run this on the Bifrost host and then retry: ' + shlex.join(command)
+            return {'status': 'untrusted_host_key', 'message': message}
         except (TimeoutError, OSError, ValueError, TypeError, asyncssh.Error, asyncssh.KeyImportError):
             return {'status': 'connection_failed'}
         finally:
@@ -304,21 +295,17 @@ def create_app(token: str, username: str = '', password: str = '', *,
         return {'status': shell.state, 'exit_code': shell.exit_code}
 
     @mcp.tool(structured_output=True)
-    async def warm_sudo(session_id: str, ctx: Context) -> dict[str, object]:
+    async def warm_sudo(session_id: str) -> dict[str, object]:
         shell = sessions.get(session_id)
         if shell is None:
             return {'status': 'not_found'}
-        target = shell.target
-        endpoint = f"[{target['host']}]:{target['port']}"
-        if not await approved(ctx, f"Warm the sudo cache on SSH {endpoint} as {target['username']}?"):
-            return {'status': 'not_approved'}
         if shell.state != 'ready':
             return {'status': 'busy' if shell.state == 'running' else shell.state}
         try:
             registered = credentials()
         except (OSError, ValueError, TypeError):
             return {'status': 'credentials_unavailable'}
-        if registered.username != target['username']:
+        if registered.username != shell.target['username']:
             return {'status': 'credentials_changed'}
 
         async def validate():

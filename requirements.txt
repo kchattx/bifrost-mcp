@@ -1,3 +1,3 @@
 # Bifrost v2 runtime dependencies.
 mcp==2.3.0
-asyncssh==2.24.1
+asyncssh==2.24.2
